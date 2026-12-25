@@ -1,0 +1,8 @@
+build/
+.git/
+__pycache__/
+*.o
+*.a
+*.so
+*.wal
+*.log

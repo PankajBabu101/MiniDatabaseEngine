@@ -1,0 +1,170 @@
+services:
+  node1:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command:
+      [
+        "kv_node",
+        "--host", "0.0.0.0",
+        "--port", "9001",
+        "--threads", "8",
+        "--queue-size", "1024",
+        "--wal-dir", "/var/lib/kv/wal"
+      ]
+    ports:
+      - "9001:9001"
+    volumes:
+      - node1_wal:/var/lib/kv/wal
+    networks:
+      - kvnet
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "bash -c 'exec 3<>/dev/tcp/127.0.0.1/9001 && printf \"PING\\n\" >&3 && IFS= read -r r <&3 && [ \"$$r\" = \"PONG\" ]'"
+        ]
+      interval: 2s
+      timeout: 2s
+      retries: 10
+      start_period: 1s
+
+  node2:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command:
+      [
+        "kv_node",
+        "--host", "0.0.0.0",
+        "--port", "9002",
+        "--threads", "8",
+        "--queue-size", "1024",
+        "--wal-dir", "/var/lib/kv/wal"
+      ]
+    ports:
+      - "9002:9002"
+    volumes:
+      - node2_wal:/var/lib/kv/wal
+    networks:
+      - kvnet
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "bash -c 'exec 3<>/dev/tcp/127.0.0.1/9002 && printf \"PING\\n\" >&3 && IFS= read -r r <&3 && [ \"$$r\" = \"PONG\" ]'"
+        ]
+      interval: 2s
+      timeout: 2s
+      retries: 10
+      start_period: 1s
+
+  node3:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command:
+      [
+        "kv_node",
+        "--host", "0.0.0.0",
+        "--port", "9003",
+        "--threads", "8",
+        "--queue-size", "1024",
+        "--wal-dir", "/var/lib/kv/wal"
+      ]
+    ports:
+      - "9003:9003"
+    volumes:
+      - node3_wal:/var/lib/kv/wal
+    networks:
+      - kvnet
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "bash -c 'exec 3<>/dev/tcp/127.0.0.1/9003 && printf \"PING\\n\" >&3 && IFS= read -r r <&3 && [ \"$$r\" = \"PONG\" ]'"
+        ]
+      interval: 2s
+      timeout: 2s
+      retries: 10
+      start_period: 1s
+
+  node4:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    profiles: ["scale"]
+    command:
+      [
+        "kv_node",
+        "--host", "0.0.0.0",
+        "--port", "9004",
+        "--threads", "8",
+        "--queue-size", "1024",
+        "--wal-dir", "/var/lib/kv/wal"
+      ]
+    ports:
+      - "9004:9004"
+    volumes:
+      - node4_wal:/var/lib/kv/wal
+    networks:
+      - kvnet
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "bash -c 'exec 3<>/dev/tcp/127.0.0.1/9004 && printf \"PING\\n\" >&3 && IFS= read -r r <&3 && [ \"$$r\" = \"PONG\" ]'"
+        ]
+      interval: 2s
+      timeout: 2s
+      retries: 10
+      start_period: 1s
+
+  coordinator:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command:
+      [
+        "coordinator",
+        "--host", "0.0.0.0",
+        "--port", "9000",
+        "--threads", "16",
+        "--queue-size", "1024",
+        "--rf", "2",
+        "--vnodes", "100",
+        "--node", "node1=node1:9001",
+        "--node", "node2=node2:9002",
+        "--node", "node3=node3:9003"
+      ]
+    ports:
+      - "9000:9000"
+    depends_on:
+      node1:
+        condition: service_healthy
+      node2:
+        condition: service_healthy
+      node3:
+        condition: service_healthy
+    networks:
+      - kvnet
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "bash -c 'exec 3<>/dev/tcp/127.0.0.1/9000 && printf \"PING\\n\" >&3 && IFS= read -r r <&3 && [ \"$$r\" = \"PONG\" ]'"
+        ]
+      interval: 2s
+      timeout: 2s
+      retries: 10
+      start_period: 1s
+
+volumes:
+  node1_wal:
+  node2_wal:
+  node3_wal:
+  node4_wal:
+
+networks:
+  kvnet:
+    driver: bridge

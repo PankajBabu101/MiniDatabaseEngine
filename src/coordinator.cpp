@@ -28,7 +28,8 @@ void signal_handler(int /*signum*/) {
 void print_usage(const char* prog) {
     std::cerr << "Usage: " << prog
               << " [--host <ip>] [--port <port>] [--threads <n>] [--queue-size <n>]"
-              << " [--rf <n>] [--vnodes <n>] [--node <id>=<host>:<port>]...\n";
+              << " [--rf <n>] [--vnodes <n>] [--state-path <file>]"
+              << " [--node <id>=<host>:<port>]...\n";
 }
 
 bool parse_size_arg(const char* arg, std::size_t& out) {
@@ -118,6 +119,13 @@ int main(int argc, char** argv) {
                 std::cerr << "Invalid --vnodes\n";
                 return 1;
             }
+        } else if (arg == "--state-path") {
+            const char* val = need_value(arg);
+            if (!val || *val == '\0') {
+                std::cerr << "Invalid --state-path\n";
+                return 1;
+            }
+            coord_cfg.state_path = val;
         } else if (arg == "--node") {
             const char* val = need_value(arg);
             std::pair<std::string, kv::NodeEndpoint> entry;
@@ -172,9 +180,12 @@ int main(int argc, char** argv) {
             [&coordinator](std::string_view line) { return coordinator.handle_line(line); },
             srv_cfg);
         std::cout << "coordinator listening on " << srv_cfg.host << ":" << server.bound_port()
-                  << " (nodes=" << initial_nodes.size()
+                  << " (nodes=" << coordinator.node_count()
                   << ", rf=" << coord_cfg.replication_factor
-                  << ", vnodes=" << coord_cfg.vnodes_per_node << ")" << std::endl;
+                  << ", vnodes=" << coord_cfg.vnodes_per_node
+                  << ", state_path="
+                  << (coord_cfg.state_path.empty() ? "<none>" : coord_cfg.state_path)
+                  << ")" << std::endl;
         server.run(sig_pipe[0]);
         std::cout << "coordinator shutdown complete" << std::endl;
     } catch (const std::exception& ex) {

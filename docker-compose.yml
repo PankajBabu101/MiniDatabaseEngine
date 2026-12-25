@@ -133,12 +133,15 @@ services:
         "--queue-size", "1024",
         "--rf", "2",
         "--vnodes", "100",
+        "--state-path", "/var/lib/kv/wal/cluster.state",
         "--node", "node1=node1:9001",
         "--node", "node2=node2:9002",
         "--node", "node3=node3:9003"
       ]
     ports:
       - "9000:9000"
+    volumes:
+      - coordinator_state:/var/lib/kv/wal
     depends_on:
       node1:
         condition: service_healthy
@@ -164,6 +167,7 @@ volumes:
   node2_wal:
   node3_wal:
   node4_wal:
+  coordinator_state:
 
 networks:
   kvnet:

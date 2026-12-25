@@ -7,15 +7,21 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <filesystem>
+#include <fstream>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unistd.h>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -312,20 +318,42 @@ public:
         std::size_t replication_factor = 2;
         std::size_t vnodes_per_node = HashRing::kDefaultVnodes;
         int rpc_timeout_ms = 1500;
+        std::string state_path;
     };
 
     ClusterCoordinator(const std::vector<std::pair<std::string, NodeEndpoint>>& initial_nodes,
                        Config cfg)
-        : cfg_(cfg), ring_(cfg.vnodes_per_node) {
-        for (const auto& [node_id, ep] : initial_nodes) {
+        : cfg_(std::move(cfg)), ring_(cfg_.vnodes_per_node) {
+        std::vector<std::pair<std::string, NodeEndpoint>> seed_nodes = initial_nodes;
+        bool loaded_from_file = false;
+        if (!cfg_.state_path.empty() &&
+            std::filesystem::exists(cfg_.state_path) &&
+            std::filesystem::file_size(cfg_.state_path) > 0) {
+            auto loaded = load_state(cfg_.state_path);
+            if (!loaded.empty()) {
+                seed_nodes = std::move(loaded);
+                loaded_from_file = true;
+            }
+        }
+
+        for (const auto& [node_id, ep] : seed_nodes) {
             if (ring_.add_node(node_id)) {
                 nodes_.emplace(node_id, ep);
             }
+        }
+
+        if (!cfg_.state_path.empty() && !loaded_from_file) {
+            save_state_atomic(cfg_.state_path, nodes_);
         }
     }
 
     ClusterCoordinator(const ClusterCoordinator&) = delete;
     ClusterCoordinator& operator=(const ClusterCoordinator&) = delete;
+
+    std::size_t node_count() const {
+        std::shared_lock<std::shared_mutex> lock(cluster_mutex_);
+        return nodes_.size();
+    }
 
     protocol::ExecResult handle_line(std::string_view raw_line) {
         while (!raw_line.empty() && (raw_line.back() == '\r' || raw_line.back() == '\n')) {
@@ -612,8 +640,16 @@ private:
             }
         }
 
+        auto candidate_nodes = nodes_;
+        candidate_nodes.emplace(node_id, ep);
+        try {
+            save_state_atomic(cfg_.state_path, candidate_nodes);
+        } catch (const std::exception& ex) {
+            return {"ERR failed persisting cluster state: " + std::string(ex.what()) + "\n", false};
+        }
+
         ring_ = std::move(new_ring);
-        nodes_.emplace(node_id, ep);
+        nodes_ = std::move(candidate_nodes);
 
         for (const auto& [old_id, cmds] : del_batches) {
             pool_.run_batch(old_id, nodes_.at(old_id), cmds, 5000);
@@ -672,8 +708,16 @@ private:
             }
         }
 
+        auto candidate_nodes = nodes_;
+        candidate_nodes.erase(node_id);
+        try {
+            save_state_atomic(cfg_.state_path, candidate_nodes);
+        } catch (const std::exception& ex) {
+            return {"ERR failed persisting cluster state: " + std::string(ex.what()) + "\n", false};
+        }
+
         ring_ = std::move(new_ring);
-        nodes_.erase(node_id);
+        nodes_ = std::move(candidate_nodes);
         pool_.invalidate(node_id);
 
         return {"OK left " + node_id + " migrated=" + std::to_string(migrated) + "\n", false};
@@ -768,6 +812,159 @@ private:
         return {"OK recovered " + node_id + " synced=" + std::to_string(synced) +
                     " deleted=" + std::to_string(deleted) + "\n",
                 false};
+    }
+
+    static bool write_all_fd(int fd, std::string_view data) noexcept {
+        std::size_t offset = 0;
+        while (offset < data.size()) {
+            const ssize_t n = ::write(fd, data.data() + offset, data.size() - offset);
+            if (n > 0) {
+                offset += static_cast<std::size_t>(n);
+                continue;
+            }
+            if (n < 0 && errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+        return true;
+    }
+
+    static bool fsync_fd(int fd) noexcept {
+        while (::fsync(fd) != 0) {
+            if (errno != EINTR) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static void save_state_atomic(const std::string& path_str,
+                                  const std::unordered_map<std::string, NodeEndpoint>& nodes) {
+        if (path_str.empty()) {
+            return;
+        }
+
+        std::vector<std::pair<std::string, NodeEndpoint>> sorted_nodes(nodes.begin(), nodes.end());
+        std::sort(sorted_nodes.begin(), sorted_nodes.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+
+        std::string payload;
+        for (const auto& [node_id, ep] : sorted_nodes) {
+            payload += node_id;
+            payload += '=';
+            payload += ep.to_string();
+            payload += '\n';
+        }
+
+        const std::filesystem::path target(path_str);
+        const std::filesystem::path parent = target.parent_path();
+        if (!parent.empty()) {
+            std::filesystem::create_directories(parent);
+        }
+
+        std::filesystem::path tmp_path = target;
+        tmp_path += ".tmp";
+
+        const int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (fd < 0) {
+            throw std::runtime_error("open failed for '" + tmp_path.string() +
+                                     "': " + std::strerror(errno));
+        }
+
+        if (!write_all_fd(fd, payload)) {
+            const int saved_errno = errno;
+            ::close(fd);
+            ::unlink(tmp_path.c_str());
+            throw std::runtime_error("write failed for '" + tmp_path.string() +
+                                     "': " + std::strerror(saved_errno));
+        }
+        if (!fsync_fd(fd)) {
+            const int saved_errno = errno;
+            ::close(fd);
+            ::unlink(tmp_path.c_str());
+            throw std::runtime_error("fsync failed for '" + tmp_path.string() +
+                                     "': " + std::strerror(saved_errno));
+        }
+        if (::close(fd) != 0) {
+            const int saved_errno = errno;
+            ::unlink(tmp_path.c_str());
+            throw std::runtime_error("close failed for '" + tmp_path.string() +
+                                     "': " + std::strerror(saved_errno));
+        }
+        if (::rename(tmp_path.c_str(), target.c_str()) != 0) {
+            const int saved_errno = errno;
+            ::unlink(tmp_path.c_str());
+            throw std::runtime_error("rename failed to '" + target.string() +
+                                     "': " + std::strerror(saved_errno));
+        }
+
+        const std::filesystem::path sync_dir = parent.empty() ? std::filesystem::path(".") : parent;
+        const int dir_fd = ::open(sync_dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (dir_fd < 0) {
+            throw std::runtime_error("open dir failed for '" + sync_dir.string() +
+                                     "': " + std::strerror(errno));
+        }
+        const bool dir_ok = fsync_fd(dir_fd);
+        const int dir_errno = errno;
+        ::close(dir_fd);
+        if (!dir_ok) {
+            throw std::runtime_error("fsync dir failed for '" + sync_dir.string() +
+                                     "': " + std::strerror(dir_errno));
+        }
+    }
+
+    static std::vector<std::pair<std::string, NodeEndpoint>> load_state(const std::string& path_str) {
+        std::ifstream in(path_str);
+        if (!in.is_open()) {
+            throw std::runtime_error("Failed to open coordinator state file '" + path_str + "'");
+        }
+
+        std::vector<std::pair<std::string, NodeEndpoint>> out;
+        std::unordered_set<std::string> seen;
+        std::string line;
+        std::size_t line_no = 0;
+
+        while (std::getline(in, line)) {
+            ++line_no;
+            if (!line.empty() && line.back() == '\r') {
+                line.pop_back();
+            }
+
+            const std::size_t first_non_ws = line.find_first_not_of(" \t");
+            if (first_non_ws == std::string::npos) {
+                continue;  // Ignore blank lines
+            }
+            const std::size_t last_non_ws = line.find_last_not_of(" \t");
+            const std::string trimmed = line.substr(first_non_ws, last_non_ws - first_non_ws + 1);
+
+            const std::size_t eq = trimmed.find('=');
+            if (eq == std::string::npos || eq == 0 || eq + 1 >= trimmed.size()) {
+                throw std::runtime_error("Malformed entry in '" + path_str +
+                                         "' at line " + std::to_string(line_no));
+            }
+            const std::string node_id = trimmed.substr(0, eq);
+            const std::string ep_str = trimmed.substr(eq + 1);
+            if (!protocol::is_valid_key(node_id)) {
+                throw std::runtime_error("Invalid node_id in '" + path_str +
+                                         "' at line " + std::to_string(line_no));
+            }
+            NodeEndpoint ep;
+            if (!parse_endpoint(ep_str, ep)) {
+                throw std::runtime_error("Invalid endpoint in '" + path_str +
+                                         "' at line " + std::to_string(line_no));
+            }
+            if (!seen.insert(node_id).second) {
+                throw std::runtime_error("Duplicate node_id '" + node_id + "' in '" + path_str +
+                                         "' at line " + std::to_string(line_no));
+            }
+            out.emplace_back(node_id, std::move(ep));
+        }
+
+        if (in.bad()) {
+            throw std::runtime_error("I/O error reading coordinator state file '" + path_str + "'");
+        }
+        return out;
     }
 
     Config cfg_;

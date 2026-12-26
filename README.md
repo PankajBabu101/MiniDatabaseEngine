@@ -36,6 +36,142 @@ A C++20 distributed, persistent, replicated key-value engine built from scratch 
                         +-------------------+
 ```
 
+### Architecture & Failover Flow (Mermaid)
+
+#### 1. Cluster Topology, Consistent Hashing & Storage Volumes
+
+```mermaid
+flowchart TB
+    Client["Client or chaos_test.py - SET, GET, DEL, ADMIN Commands"]
+
+    subgraph CoordTier["Coordinator Tier - src/coordinator.cpp, include/coordinator.hpp, include/hash_ring.hpp"]
+        CoordSrv["Coordinator Server - poll loop and 16-worker ThreadPool :9000"]
+        Coord["ClusterCoordinator - std::shared_mutex, R=2"]
+        Ring["HashRing - FNV-1a 64-bit, 100 vnodes per node"]
+        StateVol["coordinator_state - /var/lib/kv/wal/cluster.state"]
+        ConnPool["NodeConnPool - persistent TCP and 1500ms circuit breaker"]
+    end
+
+    subgraph NodeTier["Storage Nodes and WAL Volumes - Docker Compose network kvnet"]
+        N1["node1 :9001 - kv_node, KVStore + WAL"]
+        N2["node2 :9002 - kv_node, KVStore + WAL"]
+        N3["node3 :9003 - kv_node, KVStore + WAL"]
+        N4["node4 :9004 - profile scale, joined via ADMIN_JOIN"]
+
+        V1["Volume node1_wal - /var/lib/kv/wal"]
+        V2["Volume node2_wal - /var/lib/kv/wal"]
+        V3["Volume node3_wal - /var/lib/kv/wal"]
+        V4["Volume node4_wal - /var/lib/kv/wal"]
+    end
+
+    Client -->|"TCP :9000"| CoordSrv
+    CoordSrv --> Coord
+    Coord --> Ring
+    Coord -->|"atomic save on ADMIN_JOIN and ADMIN_LEAVE"| StateVol
+    Coord --> ConnPool
+
+    ConnPool -->|"REPL_SET, REPL_DEL, GET, DUMP"| N1
+    ConnPool -->|"REPL_SET, REPL_DEL, GET, DUMP"| N2
+    ConnPool -->|"REPL_SET, REPL_DEL, GET, DUMP"| N3
+    ConnPool -.->|"live key migration after ADMIN_JOIN"| N4
+
+    N1 --> V1
+    N2 --> V2
+    N3 --> V3
+    N4 -.-> V4
+
+    classDef client fill:#dbeafe,stroke:#2563eb,stroke-width:1.5px,color:#0f172a
+    classDef net fill:#e0e7ff,stroke:#4f46e5,stroke-width:1.5px,color:#0f172a
+    classDef route fill:#fef3c7,stroke:#d97706,stroke-width:1.5px,color:#0f172a
+    classDef store fill:#dcfce7,stroke:#16a34a,stroke-width:1.5px,color:#0f172a
+    classDef scale fill:#f1f5f9,stroke:#64748b,stroke-width:1.5px,stroke-dasharray:5 5,color:#0f172a
+
+    class Client client
+    class CoordSrv,ConnPool net
+    class Coord,Ring route
+    class StateVol,N1,N2,N3,V1,V2,V3 store
+    class N4,V4 scale
+```
+
+#### 2. Write Replication, Outage Failover & Peer Catch-Up (`ADMIN_RECOVER`)
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Client
+    participant Coord as Coordinator :9000
+    participant N1 as node1 :9001
+    participant N2 as node2 :9002
+
+    C->>Coord: SET k v0
+    Coord->>N1: REPL_SET k v0
+    N1-->>Coord: OK
+    Coord->>N2: REPL_SET k v0
+    N2-->>Coord: OK
+    Coord-->>C: OK
+
+    Note over N1: docker compose stop node1
+    C->>Coord: GET k
+    Coord->>N1: TCP connect attempt fails
+    Note over Coord,N1: Trip 1500ms circuit breaker cooldown
+    Coord->>N2: Failover GET k
+    N2-->>Coord: VALUE v0
+    Coord-->>C: VALUE v0
+
+    C->>Coord: SET k v1 during node1 outage
+    Coord->>N2: REPL_SET k v1
+    N2-->>Coord: OK
+    Coord-->>C: OK
+
+    Note over N1: docker compose start node1 triggers WAL replay returning stale v0
+    C->>Coord: ADMIN_RECOVER node1
+    Coord->>N1: PING + DUMP current entries
+    Coord->>N2: DUMP peer replica entries
+    Coord->>N1: Batch REPL_SET k v1 and REPL_DEL stale keys
+    N1-->>Coord: OK
+    Coord-->>C: OK recovered node1 synced=... deleted=...
+```
+
+#### 3. POSIX WAL Durability & Atomic Cluster Scaling
+
+```mermaid
+flowchart LR
+    subgraph WALFlow["POSIX WAL Write and Crash Recovery - include/kv_store.hpp, wal.hpp"]
+        W1["SET or DEL under unique_lock"]
+        W2["Frame payload_len + IEEE CRC32 + op + key + val"]
+        W3["write_all and fsync before map update"]
+        W4["Update KVStore unordered_map"]
+        W5["SIGKILL crash leaves valid prefix or torn tail"]
+        W6["Startup WAL::replay validates CRC32 prefix"]
+        W7["ftruncate and fsync strip torn tail"]
+
+        W1 --> W2 --> W3 --> W4
+        W3 -.->|"crash or restart"| W5 --> W6
+        W6 -->|"checksum mismatch at EOF"| W7
+    end
+
+    subgraph ScaleFlow["Cluster Scaling ADMIN_JOIN and ADMIN_LEAVE - include/coordinator.hpp"]
+        S1["Gather DUMP from live nodes, PING on JOIN"]
+        S2["Diff HashRing primary and backup replicas"]
+        S3["run_batch REPL_SET to new replica owners"]
+        S4["save_state_atomic - .tmp, fsync, close, rename, dir fsync"]
+        S5["Swap ring_ and nodes_ under unique_lock"]
+        S6["Prune displaced replicas via REPL_DEL on JOIN"]
+
+        S1 --> S2 --> S3 --> S4 --> S5 --> S6
+    end
+
+    classDef store fill:#dcfce7,stroke:#16a34a,stroke-width:1.5px,color:#0f172a
+    classDef route fill:#fef3c7,stroke:#d97706,stroke-width:1.5px,color:#0f172a
+    classDef net fill:#e0e7ff,stroke:#4f46e5,stroke-width:1.5px,color:#0f172a
+    classDef warn fill:#fee2e2,stroke:#dc2626,stroke-width:1.5px,color:#0f172a
+
+    class W1,W2,W3,W4,W6 store
+    class W5,W7 warn
+    class S1,S2,S3,S6 route
+    class S4,S5 net
+```
+
 ## Quick Start
 
 ### Build & Run Tests (Linux / WSL2)

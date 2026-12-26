@@ -1,7 +1,64 @@
+# Build directories and CMake artifacts
 build/
+cmake-build-*/
+out/
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+compile_commands.json
+CTestTestfile.cmake
+Testing/
+
+# Compiled objects, libraries, and executables
 *.o
+*.obj
 *.a
+*.lib
 *.so
+*.so.*
+*.dylib
+*.dll
+*.exe
+*.out
+*.pdb
+*.ilk
+*.d
+kv_node
+coordinator
+test_milestone_a
+test_milestone_b
+test_milestone_c
+
+# Local runtime WAL, state, logs, and data directories
+data/
 *.wal
+*.log
+*.state
+*.state.tmp
+*.tmp
+
+# Credentials and environment secrets
+.env
+.env.*
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+.netrc
+*credentials*
+*secret*
+
+# Python caches and virtual environments
 __pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# Editor and OS metadata
 .DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
